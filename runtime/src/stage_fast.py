@@ -73,6 +73,17 @@ def sample(args, files):
         elif os.getenv("H3_FAST_AUDIO_GUARD", "1") != "0":
             from fast_audio_guard import guard_fast_audio_rows
             stack.enter_context(guard_fast_audio_rows(model, audio_diagnostics))
+        if args.sol_tau is not None:
+            import sol_override
+            dense_steps = {part.strip() for part in args.sol_dense_steps.split(",") if part.strip()}
+            sparse_sigmas = [schedule["video"][index] for index in range(args.steps)
+                             if str(index) not in dense_steps and schedule["video"][index] > 0.0]
+            if not sparse_sigmas:
+                raise RuntimeError("Sol core enabled but every requested step stays dense")
+            sol_summary = stack.enter_context(sol_override.install(
+                model, args.sol_tau, sparse_sigmas, args.sol_aug, dispatch))
+        else:
+            sol_summary = None
         guider = BasicGuider.execute(model, conditions).result[0]
         euler = KSamplerSelect.execute(recipe["sampler"]).result[0]
         noise = RandomNoise.execute(args.seed).result[0]
@@ -85,6 +96,12 @@ def sample(args, files):
         raise RuntimeError("LoRA 路径与验收配置不一致")
     if len(qk_events) != args.steps * 50 or not dispatch.get("fused_pairs"):
         raise RuntimeError("The expected Q/K or FFN optimization path was not executed")
+    if sol_summary is not None:
+        sol_summary = dict(sol_summary, sparse_calls=dispatch.get("sol_sparse_calls", 0),
+                            dense_calls=dispatch.get("sol_dense_calls", 0))
+        if (sol_summary["sparse_calls"] != len(sol_summary["sparse_sigmas"]) * 50
+                or sol_summary["dense_calls"] != (args.steps - len(sol_summary["sparse_sigmas"])) * 50):
+            raise RuntimeError("The sol core did not run on exactly the requested steps and blocks")
     shapes = args.geometry.shapes
     parts = {name: value.cpu().contiguous() for name, value in zip(shapes, output["samples"].unbind(), strict=True)}
     for name, tensor in parts.items():
@@ -92,7 +109,7 @@ def sample(args, files):
             raise ValueError(f"{name} 潜变量形状、精度或有限性检查失败")
     save_file(parts, str(args.out / "latents.safetensors"))
     return {"steps": args.steps, "schedule": schedule, "ffn": dispatch, "qk_calls": len(qk_events),
-            "audio_diagnostics": audio_diagnostics,
+            "sol": sol_summary, "audio_diagnostics": audio_diagnostics,
             "latent_sha256": {key: hashlib.sha256(memoryview(value.numpy())).hexdigest() for key,value in parts.items()}}
 
 
@@ -121,6 +138,12 @@ def main():
     parser.add_argument("--adapter", type=Path)
     parser.add_argument("--recipe-file", type=Path)
     parser.add_argument("--reserve-vram", type=float, default=None)
+    parser.add_argument("--sol-tau", type=float, default=None,
+                        help="Sol-Attn routing threshold; setting it enables the sparse attention core")
+    parser.add_argument("--sol-aug", type=int, default=256,
+                        help="Extra top-scoring tokens each query block attends beyond its routed blocks")
+    parser.add_argument("--sol-dense-steps", default="0",
+                        help="Comma-separated step indices that stay dense while the sol core is on")
     args = parser.parse_args()
     args.geometry = from_seconds(args.duration, width=args.width, height=args.height,
                                  output_fps=args.output_fps)

@@ -84,7 +84,7 @@ def render(args, manifest):
     strategy = choose_strategy(profile, requested=args.strategy)
     case_file = EXAMPLE / "case.json"
     case = json.loads(case_file.read_text()) if case_file.is_file() else None
-    fixture = bool(args.adapter is None and args.recipe_file is None
+    fixture = bool(args.adapter is None and args.recipe_file is None and args.sol_tau is None
                    and qualifies_for_reference_hash(strategy, args.steps, geometry, args.variant) and case
                    and sha(args.condition) == case["condition_sha256"]
                    and args.seed == case["seed"])
@@ -113,6 +113,9 @@ def render(args, manifest):
         flags += ["--head-group", str(args.head_group)]
     if args.reserve_vram is not None:
         flags += ["--reserve-vram", str(args.reserve_vram)]
+    if args.sol_tau is not None:
+        flags += ["--sol-tau", str(args.sol_tau), "--sol-aug", str(args.sol_aug),
+                  "--sol-dense-steps", args.sol_dense_steps]
     nvml = shutil.which("nvidia-smi")
     if nvml is None and Path("/usr/lib/wsl/lib/nvidia-smi").is_file():
         nvml = "/usr/lib/wsl/lib/nvidia-smi"
@@ -175,6 +178,9 @@ def main():
     parser.add_argument("--strategy", choices=("fast", "stream"), default="fast")
     parser.add_argument("--variant", choices=("fl2va", "ref2va"), default="fl2va")
     parser.add_argument("--reserve-vram", type=float, default=None)
+    parser.add_argument("--sol-tau", type=float, default=None)
+    parser.add_argument("--sol-aug", type=int, default=256)
+    parser.add_argument("--sol-dense-steps", default="0")
     args = parser.parse_args()
     manifest = json.loads(MANIFEST.read_text())
     if args.command == "render":

@@ -36,6 +36,12 @@ def main():
     parser.add_argument("--head-group", type=int, default=7)
     parser.add_argument("--reserve-vram", type=float, default=None,
                         help="Reserved VRAM in GiB; if omitted, use the verified backend default")
+    parser.add_argument("--sol-tau", type=float, default=None,
+                        help="Sol-Attn routing threshold; setting it enables the sparse attention core")
+    parser.add_argument("--sol-aug", type=int, default=256,
+                        help="Extra top-scoring tokens each query block attends beyond its routed blocks")
+    parser.add_argument("--sol-dense-steps", default="0",
+                        help="Comma-separated step indices that stay dense while the sol core is on")
     parser.add_argument("--seed", type=int, default=4106)
     parser.add_argument("--duration", type=float, default=5.0,
                         help="Output duration in seconds (default: 5); H3 snaps internal frames to 17k+5")
@@ -114,6 +120,9 @@ def main():
             command += ["--recipe-file", str(args.recipe_file.resolve())]
         if args.reserve_vram is not None:
             command += ["--reserve-vram", str(args.reserve_vram)]
+        if args.sol_tau is not None:
+            command += ["--sol-tau", str(args.sol_tau), "--sol-aug", str(args.sol_aug),
+                        "--sol-dense-steps", args.sol_dense_steps]
         for name in ("deps", "condition"):
             path = getattr(args, name)
             if path is not None:
