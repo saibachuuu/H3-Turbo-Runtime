@@ -22,8 +22,7 @@ class SinkSpansTests(unittest.TestCase):
         layout = _Layout(18235, [(0, 1405, "text"), (1405, 1819, "audio"), (1819, 18235, "video")])
         sink_blocks, sink_q = sink_spans(layout)
         self.assertEqual(sink_blocks, [0, (1819 + 63) // 64])
-        self.assertEqual(sink_q, [1405 // 64, (1819 + 63) // 64])
-        self.assertLess(sink_q[0], sink_q[1])
+        self.assertEqual(sink_q, list(sink_blocks))
 
     def test_layout_without_audio_keeps_prefix_rows_dense_as_queries(self):
         layout = _Layout(200, [(0, 100, "text"), (100, 200, "video")])

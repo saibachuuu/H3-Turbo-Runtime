@@ -15,6 +15,8 @@ instead of silently falling back to dense, per the runtime's own policy.
 """
 from contextlib import contextmanager
 
+import os
+
 import torch
 
 HEADS = 56
@@ -36,28 +38,32 @@ def sink_spans(layout):
     sink_blocks: [0, ceil(video_start / 64)) -- the whole prefix (text,
     conditioning, references and the target audio) is attended exactly by
     every query.
-    sink_q: [audio_start // 64, ceil(video_start / 64)) -- the target-audio
-    rows as queries attend everything exactly.
+    sink_q: the same span -- prefix rows also run dense as queries; only the
+    target video rows (the bulk of the compute) run sparse.
     """
     video = next(((a, b) for a, b, kind in layout.segments if kind == "video"), None)
     if video is None or video[0] <= 0:
         raise RuntimeError("sol override: the packed layout has no video segment")
     blocks = [0, (video[0] + BLOCK - 1) // BLOCK]
-    audio = next(((a, b) for a, b, kind in layout.segments if kind == "audio"), None)
-    if audio is None:
-        return blocks, list(blocks)
-    return blocks, [audio[0] // BLOCK, blocks[1]]
+    # Prefix rows also run dense as queries: text rows are the conditioning
+    # carrier, and routing their queries sparsely perturbs the whole packed
+    # sequence badly enough to diverge the block chain. Only the target
+    # video rows (the bulk of the compute) run sparse.
+    return blocks, list(blocks)
 
 
 def step_is_sparse(sigma, sparse_sigmas):
     return any(abs(sigma - value) <= SIGMA_TOLERANCE for value in sparse_sigmas)
 
 
-def install(model, tau, sparse_sigmas, token_aug, counters):
+@contextmanager
+def install(model, tau, sparse_sigmas, token_aug, counters, topk_ratio=0.0, sparse_blocks=None):
     """Put the sol override on the model's optimized_attention hook.
 
     sparse_sigmas lists the video sigmas of exactly the steps that run
     sparse; every other observed sigma runs the stock int8 attention.
+    topk_ratio > 0 selects the SLA-style fixed keep-fraction instead of the
+    tau threshold (tau is ignored then).
     """
     import comfy_kitchen as kitchen
     from comfy.ldm.modules.attention import AttentionTensorContainer, attention_comfy_kitchen_int8
@@ -68,6 +74,9 @@ def install(model, tau, sparse_sigmas, token_aug, counters):
     if not wanted:
         raise ValueError("sparse_sigmas is empty; nothing would run sparse")
     token_aug = validate_token_aug(token_aug)
+    topk_ratio = float(topk_ratio)
+    if topk_ratio and not 0.0 < topk_ratio < 1.0:
+        raise ValueError(f"topk_ratio must be 0 or in (0, 1), got {topk_ratio}")
 
     def override(func, q, k, v, heads, mask=None, attn_precision=None,
                  skip_reshape=False, skip_output_reshape=False, **kwargs):
@@ -76,9 +85,12 @@ def install(model, tau, sparse_sigmas, token_aug, counters):
         def dense():
             counters["sol_dense_calls"] = counters.get("sol_dense_calls", 0) + 1
             wrapped = tuple(AttentionTensorContainer(tensor) for tensor in (q, k, v))
-            return attention_comfy_kitchen_int8.container_function(
+            result = attention_comfy_kitchen_int8.container_function(
                 *wrapped, heads, mask=mask, attn_precision=attn_precision,
                 skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+            counters.setdefault("sol_dense_trace", []).append(
+                (options.get("block_index"), float(result.abs().max())))
+            return result
 
         # The H3 attention calls with containers, skip_reshape=True and no
         # mask; q/k/v arrive unpacked as (1, 56, tokens, 128) float32.
@@ -94,11 +106,34 @@ def install(model, tau, sparse_sigmas, token_aug, counters):
             raise RuntimeError("sol override: sampler sigmas missing from transformer options")
         if not step_is_sparse(float(sigmas[0]), wanted):
             return dense()
+        if sparse_blocks is not None and options.get("block_index") not in sparse_blocks:
+            return dense()
         sink_blocks, sink_q = sink_spans(layout)
         qs, ks, vs = (tensor.transpose(1, 2).to(torch.bfloat16).contiguous() for tensor in (q, k, v))
+        for name, tensor in (("q", qs), ("k", ks), ("v", vs)):
+            if not torch.isfinite(tensor).all():
+                trace = counters.get("sol_absmax_trace", [])[-6:]
+                dense_tail = [row for row in counters.get("sol_dense_trace", []) if row[0] in (34, 36, 38, 39)]
+                print("H3_SOL_TRACE", trace, "dense-tail", dense_tail, flush=True)
+                raise RuntimeError(f"sol attention received non-finite {name} at sigma {float(sigmas[0]):.4f}, "
+                                   f"block {options.get('block_index')}; the upstream activations diverged")
         out = kitchen.sol_attn(qs, ks, vs, tau=tau, scale=kwargs.get("scale"),
-                               sink_blocks=sink_blocks, sink_q=sink_q, token_aug=token_aug).to(q.dtype)
+                               sink_blocks=sink_blocks, sink_q=sink_q, token_aug=token_aug,
+                               topk_ratio=topk_ratio).to(q.dtype)
         counters["sol_sparse_calls"] = counters.get("sol_sparse_calls", 0) + 1
+        counters.setdefault("sol_absmax_trace", []).append(
+            (options.get("block_index"), float(out.abs().max()), bool(torch.isfinite(out).all())))
+        if os.environ.get("H3_SOL_AUDIT") == "1" and "sol_audit_maxdiff" not in counters:
+            wrapped = tuple(AttentionTensorContainer(tensor) for tensor in (q, k, v))
+            reference = attention_comfy_kitchen_int8.container_function(
+                *wrapped, heads, mask=mask, attn_precision=attn_precision,
+                skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+            counters["sol_audit_maxdiff"] = float((out.reshape(reference.shape) - reference).abs().max())
+            dump = os.environ.get("H3_SOL_AUDIT_DUMP", "")
+            if dump:
+                from safetensors.torch import save_file
+                save_file({"q": qs, "k": ks, "v": vs}, dump)
+            print("H3_SOL_AUDIT dumped", dump, "maxdiff", counters["sol_audit_maxdiff"], flush=True)
         if skip_output_reshape:
             return out.transpose(1, 2)
         return out.reshape(q.shape[0], -1, heads * HEAD_DIM)
@@ -107,7 +142,8 @@ def install(model, tau, sparse_sigmas, token_aug, counters):
     previous = options.get("optimized_attention_override")
     options["optimized_attention_override"] = override
     try:
-        yield {"tau": float(tau), "sparse_sigmas": wanted, "token_aug": token_aug}
+        yield {"tau": float(tau), "sparse_sigmas": wanted, "token_aug": token_aug,
+               "topk_ratio": topk_ratio, "sparse_blocks": None if sparse_blocks is None else sorted(sparse_blocks)}
     finally:
         if previous is None:
             options.pop("optimized_attention_override", None)

@@ -80,8 +80,10 @@ def sample(args, files):
                              if str(index) not in dense_steps and schedule["video"][index] > 0.0]
             if not sparse_sigmas:
                 raise RuntimeError("Sol core enabled but every requested step stays dense")
+            sparse_blocks = ({int(part.strip()) for part in args.sol_blocks.split(",") if part.strip()} or None)
             sol_summary = stack.enter_context(sol_override.install(
-                model, args.sol_tau, sparse_sigmas, args.sol_aug, dispatch))
+                model, args.sol_tau, sparse_sigmas, args.sol_aug, dispatch,
+                topk_ratio=args.sol_topk, sparse_blocks=sparse_blocks))
         else:
             sol_summary = None
         guider = BasicGuider.execute(model, conditions).result[0]
@@ -99,8 +101,9 @@ def sample(args, files):
     if sol_summary is not None:
         sol_summary = dict(sol_summary, sparse_calls=dispatch.get("sol_sparse_calls", 0),
                             dense_calls=dispatch.get("sol_dense_calls", 0))
-        if (sol_summary["sparse_calls"] != len(sol_summary["sparse_sigmas"]) * 50
-                or sol_summary["dense_calls"] != (args.steps - len(sol_summary["sparse_sigmas"])) * 50):
+        requested = len(sol_summary["sparse_sigmas"]) * len(sol_summary.get("sparse_blocks") or range(50))
+        if (sol_summary["sparse_calls"] != requested
+                or sol_summary["dense_calls"] != args.steps * 50 - requested):
             raise RuntimeError("The sol core did not run on exactly the requested steps and blocks")
     shapes = args.geometry.shapes
     parts = {name: value.cpu().contiguous() for name, value in zip(shapes, output["samples"].unbind(), strict=True)}
@@ -140,10 +143,14 @@ def main():
     parser.add_argument("--reserve-vram", type=float, default=None)
     parser.add_argument("--sol-tau", type=float, default=None,
                         help="Sol-Attn routing threshold; setting it enables the sparse attention core")
+    parser.add_argument("--sol-topk", type=float, default=0.0,
+                        help="When nonzero, keep this fraction of key blocks exactly (SLA mode) instead of the tau threshold")
     parser.add_argument("--sol-aug", type=int, default=256,
                         help="Extra top-scoring tokens each query block attends beyond its routed blocks")
     parser.add_argument("--sol-dense-steps", default="0",
                         help="Comma-separated step indices that stay dense while the sol core is on")
+    parser.add_argument("--sol-blocks", default="",
+                        help="Optional comma-separated whitelist of block indices that run sparse; empty means all")
     args = parser.parse_args()
     args.geometry = from_seconds(args.duration, width=args.width, height=args.height,
                                  output_fps=args.output_fps)
