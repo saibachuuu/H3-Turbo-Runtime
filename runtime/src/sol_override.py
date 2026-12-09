@@ -63,7 +63,8 @@ def _finite(tensor):
 
 
 @contextmanager
-def install(model, tau, sparse_sigmas, token_aug, counters, topk_ratio=0.0, sparse_blocks=None):
+def install(model, tau, sparse_sigmas, token_aug, counters, topk_ratio=0.0, sparse_blocks=None,
+            *, backend="compiled"):
     """Put the sol override on the model's optimized_attention hook.
 
     sparse_sigmas lists the video sigmas of exactly the steps that run
@@ -71,11 +72,25 @@ def install(model, tau, sparse_sigmas, token_aug, counters, topk_ratio=0.0, spar
     topk_ratio > 0 selects the SLA-style fixed keep-fraction instead of the
     tau threshold (tau is ignored then).
     """
-    import comfy_kitchen as kitchen
     from comfy.ldm.modules.attention import AttentionTensorContainer, attention_comfy_kitchen_int8
 
-    if not kitchen.sol_attn_is_available(torch.device("cuda")):
-        raise RuntimeError("no compiled sol_attn kernel for this GPU; refusing implicit dense")
+    if backend == "compiled":
+        import comfy_kitchen as kitchen
+
+        if not kitchen.sol_attn_is_available(torch.device("cuda")):
+            raise RuntimeError("no compiled sol_attn kernel for this GPU; refusing implicit dense")
+        core = kitchen.sol_attn
+    elif backend == "native":
+        from sol_native import SolAttention
+
+        if not sparse_blocks:
+            raise ValueError("Native Sol requires an explicit --sol-blocks whitelist")
+        if (torch.version.cuda is None or not torch.cuda.is_available()
+                or torch.cuda.get_device_capability() < (8, 0)):
+            raise RuntimeError("Native Sol requires CUDA with SM 8.0 or newer")
+        core = SolAttention(tau, topk_ratio, token_aug)
+    else:
+        raise ValueError(f"Unknown Sol backend: {backend}")
     wanted = tuple(float(value) for value in sparse_sigmas)
     if not wanted:
         raise ValueError("sparse_sigmas is empty; nothing would run sparse")
@@ -94,9 +109,14 @@ def install(model, tau, sparse_sigmas, token_aug, counters, topk_ratio=0.0, spar
     def check_step():
         if pending:
             flags = torch.stack([flag for _, _, flag in pending]).tolist()
-            for (block, name, _), finite in zip(pending, flags, strict=True):
-                if not finite:
-                    raise RuntimeError(f"sol attention: non-finite {name} at sigma {sigma:.4f}, block {block}")
+            for (block, name, _), value in zip(pending, flags, strict=True):
+                if name is None:
+                    if not value:
+                        continue
+                    name = "/".join(label for bit, label in enumerate(("q", "k", "v", "output")) if value & (1 << bit))
+                elif value:
+                    continue
+                raise RuntimeError(f"sol attention: non-finite {name} at sigma {sigma:.4f}, block {block}")
             pending.clear()
 
     def override(func, q, k, v, heads, mask=None, attn_precision=None,
@@ -137,33 +157,37 @@ def install(model, tau, sparse_sigmas, token_aug, counters, topk_ratio=0.0, spar
         if not sparse_step or (sparse_blocks is not None and block not in sparse_blocks):
             return dense()
         sink_blocks, sink_q = sink_spans(layout)
-        qs, ks, vs = (tensor.transpose(1, 2).to(torch.bfloat16).contiguous() for tensor in (q, k, v))
-        out = kitchen.sol_attn(qs, ks, vs, tau=tau, scale=kwargs.get("scale"),
-                               sink_blocks=sink_blocks, sink_q=sink_q, token_aug=token_aug,
-                               topk_ratio=topk_ratio).to(q.dtype)
+        if backend == "native":
+            out, bad = core(q, k, v, sink_blocks[1], kwargs.get("scale"))
+            pending.append((block, None, bad))
+        else:
+            qs, ks, vs = (tensor.transpose(1, 2).to(torch.bfloat16).contiguous() for tensor in (q, k, v))
+            out = core(qs, ks, vs, tau=tau, scale=kwargs.get("scale"), sink_blocks=sink_blocks,
+                       sink_q=sink_q, token_aug=token_aug, topk_ratio=topk_ratio).to(q.dtype)
+            pending.extend((block, name, _finite(tensor))
+                           for name, tensor in (("q", qs), ("k", ks), ("v", vs), ("output", out)))
         counters["sol_sparse_calls"] = counters.get("sol_sparse_calls", 0) + 1
-        pending.extend((block, name, _finite(tensor))
-                       for name, tensor in (("q", qs), ("k", ks), ("v", vs), ("output", out)))
+        result = out.transpose(1, 2) if skip_output_reshape else out.reshape(q.shape[0], -1, heads * HEAD_DIM)
         if audit and "sol_audit_maxdiff" not in counters:
             wrapped = tuple(AttentionTensorContainer(tensor) for tensor in (q, k, v))
             reference = attention_comfy_kitchen_int8.container_function(
                 *wrapped, heads, mask=mask, attn_precision=attn_precision,
                 skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
-            counters["sol_audit_maxdiff"] = float((out.reshape(reference.shape) - reference).abs().max())
+            counters["sol_audit_maxdiff"] = float((result - reference).abs().max())
             dump = os.environ.get("H3_SOL_AUDIT_DUMP", "")
             if dump:
                 from safetensors.torch import save_file
+                if backend == "native":
+                    qs, ks, vs = (t.transpose(1, 2).to(torch.bfloat16).contiguous() for t in (q, k, v))
                 save_file({"q": qs, "k": ks, "v": vs}, dump)
             print("H3_SOL_AUDIT dumped", dump, "maxdiff", counters["sol_audit_maxdiff"], flush=True)
-        if skip_output_reshape:
-            return out.transpose(1, 2)
-        return out.reshape(q.shape[0], -1, heads * HEAD_DIM)
+        return result
 
     options = model.model_options["transformer_options"]
     previous = options.get("optimized_attention_override")
     options["optimized_attention_override"] = override
     try:
-        yield {"tau": float(tau), "sparse_sigmas": wanted, "token_aug": token_aug,
+        yield {"backend": backend, "tau": float(tau), "sparse_sigmas": wanted, "token_aug": token_aug,
                "topk_ratio": topk_ratio, "sparse_blocks": None if sparse_blocks is None else sorted(sparse_blocks)}
         check_step()
     finally:

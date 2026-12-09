@@ -42,6 +42,8 @@ def main():
                         help="When nonzero, keep this fraction of key blocks exactly (SLA mode) instead of the tau threshold")
     parser.add_argument("--sol-aug", type=int, default=256,
                         help="Extra top-scoring tokens each query block attends beyond its routed blocks")
+    parser.add_argument("--sol-backend", choices=("compiled", "native"), default="compiled",
+                        help="Use the compiled Sol reference or the local Triton implementation")
     parser.add_argument("--sol-dense-steps", default="0",
                         help="Comma-separated step indices that stay dense while the sol core is on")
     parser.add_argument("--sol-blocks", default="",
@@ -64,6 +66,8 @@ def main():
     parser.add_argument("--condition", type=Path)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
+    if args.sol_backend == "native" and args.sol_tau is None:
+        parser.error("--sol-backend native requires --sol-tau")
     if args.action != "configure-comfy" and args.models is None:
         parser.error(f"{args.action} requires --models")
     if args.action == "render" and args.out is None:
@@ -127,7 +131,7 @@ def main():
         if args.sol_tau is not None:
             command += ["--sol-tau", str(args.sol_tau), "--sol-aug", str(args.sol_aug),
                         "--sol-topk", str(args.sol_topk), "--sol-dense-steps", args.sol_dense_steps,
-                        "--sol-blocks", args.sol_blocks]
+                        "--sol-blocks", args.sol_blocks, "--sol-backend", args.sol_backend]
         for name in ("deps", "condition"):
             path = getattr(args, name)
             if path is not None:

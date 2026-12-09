@@ -83,7 +83,7 @@ def sample(args, files):
             sparse_blocks = ({int(part.strip()) for part in args.sol_blocks.split(",") if part.strip()} or None)
             sol_summary = stack.enter_context(sol_override.install(
                 model, args.sol_tau, sparse_sigmas, args.sol_aug, dispatch,
-                topk_ratio=args.sol_topk, sparse_blocks=sparse_blocks))
+                topk_ratio=args.sol_topk, sparse_blocks=sparse_blocks, backend=args.sol_backend))
         else:
             sol_summary = None
         guider = BasicGuider.execute(model, conditions).result[0]
@@ -147,11 +147,15 @@ def main():
                         help="When nonzero, keep this fraction of key blocks exactly (SLA mode) instead of the tau threshold")
     parser.add_argument("--sol-aug", type=int, default=256,
                         help="Extra top-scoring tokens each query block attends beyond its routed blocks")
+    parser.add_argument("--sol-backend", choices=("compiled", "native"), default="compiled",
+                        help="Use the compiled Sol reference or the local Triton implementation")
     parser.add_argument("--sol-dense-steps", default="0",
                         help="Comma-separated step indices that stay dense while the sol core is on")
     parser.add_argument("--sol-blocks", default="",
                         help="Optional comma-separated whitelist of block indices that run sparse; empty means all")
     args = parser.parse_args()
+    if args.sol_backend == "native" and args.sol_tau is None:
+        parser.error("--sol-backend native requires --sol-tau")
     args.geometry = from_seconds(args.duration, width=args.width, height=args.height,
                                  output_fps=args.output_fps)
 

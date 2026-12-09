@@ -116,7 +116,7 @@ def render(args, manifest):
     if args.sol_tau is not None:
         flags += ["--sol-tau", str(args.sol_tau), "--sol-aug", str(args.sol_aug),
                   "--sol-topk", str(args.sol_topk), "--sol-dense-steps", args.sol_dense_steps,
-                  "--sol-blocks", args.sol_blocks]
+                  "--sol-blocks", args.sol_blocks, "--sol-backend", args.sol_backend]
     nvml = shutil.which("nvidia-smi")
     if nvml is None and Path("/usr/lib/wsl/lib/nvidia-smi").is_file():
         nvml = "/usr/lib/wsl/lib/nvidia-smi"
@@ -182,9 +182,12 @@ def main():
     parser.add_argument("--sol-tau", type=float, default=None)
     parser.add_argument("--sol-topk", type=float, default=0.0)
     parser.add_argument("--sol-aug", type=int, default=256)
+    parser.add_argument("--sol-backend", choices=("compiled", "native"), default="compiled")
     parser.add_argument("--sol-dense-steps", default="0")
     parser.add_argument("--sol-blocks", default="")
     args = parser.parse_args()
+    if args.sol_backend == "native" and (args.sol_tau is None or args.strategy != "fast"):
+        parser.error("--sol-backend native requires --sol-tau and --strategy fast")
     manifest = json.loads(MANIFEST.read_text())
     if args.command == "render":
         from recipe import load_recipe
