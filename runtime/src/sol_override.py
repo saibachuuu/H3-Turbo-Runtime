@@ -7,8 +7,8 @@ core itself is replaced, and only on the sigma steps the caller listed.
 
 The packed prefix before the target video segment (text, conditioning rows,
 references and the target audio) stays exact for every query, and the
-target-audio rows run dense as queries, so the generated audio never sees a
-sparse pattern and fast_audio_guard keeps watching the same arithmetic.
+target-audio rows run dense as queries. Their inputs can still change when
+earlier attention updates video rows sparsely.
 
 Anything unexpected (wrong shape, dtype, missing layout or sigmas) raises
 instead of silently falling back to dense, per the runtime's own policy.
@@ -56,6 +56,12 @@ def step_is_sparse(sigma, sparse_sigmas):
     return any(abs(sigma - value) <= SIGMA_TOLERANCE for value in sparse_sigmas)
 
 
+def _finite(tensor):
+    # One reduction, without materializing a full tensor of boolean flags.
+    minimum, maximum = torch.aminmax(tensor)
+    return (minimum > -torch.inf) & (maximum < torch.inf)
+
+
 @contextmanager
 def install(model, tau, sparse_sigmas, token_aug, counters, topk_ratio=0.0, sparse_blocks=None):
     """Put the sol override on the model's optimized_attention hook.
@@ -78,19 +84,32 @@ def install(model, tau, sparse_sigmas, token_aug, counters, topk_ratio=0.0, spar
     if topk_ratio and not 0.0 < topk_ratio < 1.0:
         raise ValueError(f"topk_ratio must be 0 or in (0, 1), got {topk_ratio}")
 
+    last_block = -1
+    last_sigmas = None
+    sigma = None
+    sparse_step = False
+    pending = []
+    audit = os.environ.get("H3_SOL_AUDIT") == "1"
+
+    def check_step():
+        if pending:
+            flags = torch.stack([flag for _, _, flag in pending]).tolist()
+            for (block, name, _), finite in zip(pending, flags, strict=True):
+                if not finite:
+                    raise RuntimeError(f"sol attention: non-finite {name} at sigma {sigma:.4f}, block {block}")
+            pending.clear()
+
     def override(func, q, k, v, heads, mask=None, attn_precision=None,
                  skip_reshape=False, skip_output_reshape=False, **kwargs):
+        nonlocal last_block, last_sigmas, sigma, sparse_step
         options = kwargs.get("transformer_options") or {}
 
         def dense():
             counters["sol_dense_calls"] = counters.get("sol_dense_calls", 0) + 1
             wrapped = tuple(AttentionTensorContainer(tensor) for tensor in (q, k, v))
-            result = attention_comfy_kitchen_int8.container_function(
+            return attention_comfy_kitchen_int8.container_function(
                 *wrapped, heads, mask=mask, attn_precision=attn_precision,
                 skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
-            counters.setdefault("sol_dense_trace", []).append(
-                (options.get("block_index"), float(result.abs().max())))
-            return result
 
         # The H3 attention calls with containers, skip_reshape=True and no
         # mask; q/k/v arrive unpacked as (1, 56, tokens, 128) float32.
@@ -101,29 +120,31 @@ def install(model, tau, sparse_sigmas, token_aug, counters, topk_ratio=0.0, spar
         layout = options.get("minimax_h3_layout")
         if layout is None or layout.seq_len != q.shape[2]:
             raise RuntimeError("sol override: no matching H3 layout; refusing implicit dense")
+        block = options.get("block_index")
+        if not isinstance(block, int) or block < 0:
+            raise RuntimeError("sol override: H3 block index missing from transformer options")
         sigmas = options.get("sigmas")
         if sigmas is None or len(sigmas) == 0:
             raise RuntimeError("sol override: sampler sigmas missing from transformer options")
-        if not step_is_sparse(float(sigmas[0]), wanted):
-            return dense()
-        if sparse_blocks is not None and options.get("block_index") not in sparse_blocks:
+        # H3 visits blocks in order within one forward, sharing the sigma
+        # tensor. Read the new sigma and the previous step's flags only here.
+        if block <= last_block or sigmas is not last_sigmas:
+            check_step()
+            last_sigmas = sigmas
+            sigma = float(sigmas[0])
+            sparse_step = step_is_sparse(sigma, wanted)
+        last_block = block
+        if not sparse_step or (sparse_blocks is not None and block not in sparse_blocks):
             return dense()
         sink_blocks, sink_q = sink_spans(layout)
         qs, ks, vs = (tensor.transpose(1, 2).to(torch.bfloat16).contiguous() for tensor in (q, k, v))
-        for name, tensor in (("q", qs), ("k", ks), ("v", vs)):
-            if not torch.isfinite(tensor).all():
-                trace = counters.get("sol_absmax_trace", [])[-6:]
-                dense_tail = [row for row in counters.get("sol_dense_trace", []) if row[0] in (34, 36, 38, 39)]
-                print("H3_SOL_TRACE", trace, "dense-tail", dense_tail, flush=True)
-                raise RuntimeError(f"sol attention received non-finite {name} at sigma {float(sigmas[0]):.4f}, "
-                                   f"block {options.get('block_index')}; the upstream activations diverged")
         out = kitchen.sol_attn(qs, ks, vs, tau=tau, scale=kwargs.get("scale"),
                                sink_blocks=sink_blocks, sink_q=sink_q, token_aug=token_aug,
                                topk_ratio=topk_ratio).to(q.dtype)
         counters["sol_sparse_calls"] = counters.get("sol_sparse_calls", 0) + 1
-        counters.setdefault("sol_absmax_trace", []).append(
-            (options.get("block_index"), float(out.abs().max()), bool(torch.isfinite(out).all())))
-        if os.environ.get("H3_SOL_AUDIT") == "1" and "sol_audit_maxdiff" not in counters:
+        pending.extend((block, name, _finite(tensor))
+                       for name, tensor in (("q", qs), ("k", ks), ("v", vs), ("output", out)))
+        if audit and "sol_audit_maxdiff" not in counters:
             wrapped = tuple(AttentionTensorContainer(tensor) for tensor in (q, k, v))
             reference = attention_comfy_kitchen_int8.container_function(
                 *wrapped, heads, mask=mask, attn_precision=attn_precision,
@@ -144,6 +165,7 @@ def install(model, tau, sparse_sigmas, token_aug, counters, topk_ratio=0.0, spar
     try:
         yield {"tau": float(tau), "sparse_sigmas": wanted, "token_aug": token_aug,
                "topk_ratio": topk_ratio, "sparse_blocks": None if sparse_blocks is None else sorted(sparse_blocks)}
+        check_step()
     finally:
         if previous is None:
             options.pop("optimized_attention_override", None)
