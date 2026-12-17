@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from geometry import as_metadata, from_seconds
 from compat import profile_from_capability, choose_strategy
-from model_assets import selected_weights
+from model_assets import add_lora_arguments, selected_weights
 
 MANIFEST = ROOT / "models" / "manifest.json"
 EXAMPLE = ROOT / "examples" / "nora"
@@ -26,12 +26,12 @@ def sha(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def verify_weights(model_root, manifest, *, hashes=False, variant="fl2va", adapter=None):
+def verify_weights(model_root, manifest, *, hashes=False, variant="fl2va", adapter=None, no_lora=False):
     """Validate checkpoint sizes and optionally pinned SHA-256 before execution."""
     if adapter is not None and not adapter.is_file():
         raise FileNotFoundError(adapter)
     for asset in selected_weights(manifest, variant):
-        if adapter is not None and asset["id"] == "lora":
+        if asset["id"] == "lora" and (no_lora or adapter is not None):
             continue
         path = model_root / asset["name"]
         if not path.is_file() or path.stat().st_size != asset["bytes"]:
@@ -84,7 +84,7 @@ def render(args, manifest):
     strategy = choose_strategy(profile, requested=args.strategy)
     case_file = EXAMPLE / "case.json"
     case = json.loads(case_file.read_text()) if case_file.is_file() else None
-    fixture = bool(args.adapter is None and args.recipe_file is None and args.sol_tau is None
+    fixture = bool(not args.no_lora and args.adapter is None and args.recipe_file is None and args.sol_tau is None
                    and qualifies_for_reference_hash(strategy, args.steps, geometry, args.variant) and case
                    and sha(args.condition) == case["condition_sha256"]
                    and args.seed == case["seed"])
@@ -105,7 +105,9 @@ def render(args, manifest):
     flags += ["--duration", str(args.duration), "--width", str(args.width),
               "--height", str(args.height), "--output-fps", str(args.output_fps),
               "--steps", str(args.steps), "--variant", args.variant]
-    if args.adapter is not None:
+    if args.no_lora:
+        flags.append("--no-lora")
+    elif args.adapter is not None:
         flags += ["--adapter", str(args.adapter)]
     if args.recipe_file is not None:
         flags += ["--recipe-file", str(args.recipe_file)]
@@ -172,7 +174,7 @@ def main():
     parser.add_argument("--width", type=int, default=832)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--output-fps", type=int, default=24)
-    parser.add_argument("--adapter", type=Path)
+    add_lora_arguments(parser)
     parser.add_argument("--recipe-file", type=Path)
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--head-group", type=int, choices=(1, 2, 4, 7, 8, 14, 28, 56), default=7)
@@ -193,7 +195,7 @@ def main():
         from recipe import load_recipe
         load_recipe(args.variant, args.recipe_file)
     verify_weights(args.models.resolve(), manifest, hashes=args.command == "verify",
-                   variant=args.variant, adapter=args.adapter)
+                   variant=args.variant, adapter=args.adapter, no_lora=args.no_lora)
     if args.command == "verify":
         case_file = EXAMPLE / "case.json"
         if case_file.is_file():

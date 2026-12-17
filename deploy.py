@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import sys
 
+from runtime.model_assets import add_lora_arguments
+
 ROOT = Path(__file__).resolve().parent
 
 
@@ -55,8 +57,7 @@ def main():
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--output-fps", type=int, default=24,
                         help="Output frame rate; native H3 generation stays at 24 fps")
-    parser.add_argument("--adapter", type=Path,
-                        help="Optional compatible H3 LoRA safetensors, replacing the bundled Turbo adapter")
+    add_lora_arguments(parser)
     parser.add_argument("--recipe-file", type=Path,
                         help="Optional JSON recipe map for explicit sampler, sigma schedule and shifts")
     parser.add_argument("--comfy", required=True, type=Path)
@@ -106,7 +107,7 @@ def main():
             raise ValueError(f"{command} is required")
     verify_weights = runpy.run_path(str(entry))["verify_weights"]
     verify_weights(args.models, manifest, hashes=args.hash_weights, variant=args.variant,
-                   adapter=args.adapter)
+                   adapter=args.adapter, no_lora=args.no_lora)
     profile = check_runtime(args.deps)
     if args.action == "check":
         print("Environment and model assets checked; no backend selected")
@@ -122,7 +123,9 @@ def main():
                     "--output-fps", str(args.output_fps), "--steps", str(args.steps),
                     "--strategy", strategy, "--variant", args.variant, "--head-group", str(args.head_group),
                     "--seed", str(args.seed)]
-        if args.adapter is not None:
+        if args.no_lora:
+            command.append("--no-lora")
+        elif args.adapter is not None:
             command += ["--adapter", str(args.adapter.resolve())]
         if args.recipe_file is not None:
             command += ["--recipe-file", str(args.recipe_file.resolve())]

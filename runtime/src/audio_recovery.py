@@ -40,11 +40,12 @@ def inspect_one_audio_row(module, x, first, second):
     w2, s2, group2, dtype2 = unpack_for_call(module.fc2, x)
     raw = native.int8_linear(x, w1, s1, out_dtype=dtype1, convrot=True,
                              convrot_groupsize=group1)
-    fp16_delta1 = half_delta(x, first)
-    after1 = raw.clone()
-    after1.add_(fp16_delta1, alpha=first.scale)
-    details = {"fc1_base": summary(raw), "fc1_fp16_delta": summary(fp16_delta1),
-               "fc1_after_fp16_lora": summary(after1)}
+    details = {"fc1_base": summary(raw)}
+    after1 = raw
+    if first is not None:
+        fp16_delta1 = half_delta(x, first)
+        after1 = raw.add(fp16_delta1, alpha=first.scale)
+        details.update(fc1_fp16_delta=summary(fp16_delta1), fc1_after_fp16_lora=summary(after1))
     if not torch.isfinite(after1).all():
         return details
     hidden2 = ops._eager_input_act(after1, "swiglu")
@@ -53,11 +54,11 @@ def inspect_one_audio_row(module, x, first, second):
         return details
     output2 = native.int8_linear(after1, w2, s2, out_dtype=dtype2,
                                  convrot=True, convrot_groupsize=group2, input_act="swiglu")
-    delta2 = half_delta(hidden2, second)
-    final = output2.clone()
-    final.add_(delta2, alpha=second.scale)
-    details.update(fc2_base=summary(output2), fc2_fp16_delta=summary(delta2),
-                   fc2_after_fp16_lora=summary(final))
+    details["fc2_base"] = summary(output2)
+    if second is not None:
+        delta2 = half_delta(hidden2, second)
+        final = output2.add(delta2, alpha=second.scale)
+        details.update(fc2_fp16_delta=summary(delta2), fc2_after_fp16_lora=summary(final))
     return details
 
 
@@ -65,10 +66,12 @@ def recompute_ffn(module, x, first, second):
     w1, s1, group1, dtype1 = unpack_for_call(module.fc1, x)
     w2, s2, group2, dtype2 = unpack_for_call(module.fc2, x)
     raw = native.int8_linear(x, w1, s1, out_dtype=dtype1, convrot=True, convrot_groupsize=group1)
-    fp32_lora_add(raw, x, first)
+    if first is not None:
+        fp32_lora_add(raw, x, first)
     value = native.int8_linear(raw, w2, s2, out_dtype=dtype2, convrot=True,
                               convrot_groupsize=group2, input_act="swiglu")
-    fp32_lora_add(value, ops._eager_input_act(raw, "swiglu"), second)
+    if second is not None:
+        fp32_lora_add(value, ops._eager_input_act(raw, "swiglu"), second)
     return value
 
 

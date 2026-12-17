@@ -51,7 +51,12 @@ def guard_fast_audio_rows(model, stats):
         if not torch.isfinite(repaired).all():
             raise RuntimeError("FP32 FC1/FC2 recovery also produced nonfinite audio")
         result.index_copy_(0, indices, repaired)
-        info = {"step": step, "module": first.prefix,
+        if first is None:
+            index = next(i for i, block in enumerate(diffusion.blocks) if block.mlp is module)
+            prefix = f"diffusion_model.blocks.{index}.mlp.fc1"
+        else:
+            prefix = first.prefix
+        info = {"step": step, "module": prefix,
                 "audio_rows": bad_local.tolist(), "recomputed_rows": int(indices.numel())}
         stats.setdefault("ffn_recovered_audio", []).append(info)
         print("H3_FAST_AUDIO_ROW_RECOVERED", info, flush=True)

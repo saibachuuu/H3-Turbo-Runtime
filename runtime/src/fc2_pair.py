@@ -21,16 +21,19 @@ class PairedFC2:
     """Keep the baseline quantization and LoRA row geometry and write FC2 in-place."""
 
     def __init__(self, weight, weight_scale, group, out_dtype, adapter, adapter_weights):
-        down, up = adapter_weights
         if (not KITCHEN_SUPPORTED or not torch.is_inference_mode_enabled()
                 or not weight.is_cuda or not weight.is_contiguous()
                 or weight.shape != (N, K) or weight.dtype != torch.int8
-                or group != GROUP or out_dtype != torch.float32
-                or down.ndim != 2 or up.ndim != 2
-                or down.shape[1] != K or up.shape != (N, down.shape[0])
-                or down.dtype != torch.float16 or up.dtype != torch.float16
-                or down.device != weight.device or up.device != weight.device):
+                or group != GROUP or out_dtype != torch.float32):
             raise RuntimeError("Paired FC2 requires the frozen H3 arithmetic contract")
+        if adapter is not None:
+            down, up = adapter_weights
+            if (down.ndim != 2 or up.ndim != 2
+                    or down.shape[1] != K or up.shape != (N, down.shape[0])
+                    or down.dtype != torch.float16 or up.dtype != torch.float16
+                    or down.device != weight.device or up.device != weight.device):
+                raise RuntimeError("Paired FC2 requires matching FP16 adapter weights")
+            self.down, self.up = down, up
 
         self.device = weight.device
         self.weight = weight
@@ -38,7 +41,6 @@ class PairedFC2:
         if self.column_scale.shape != (N,):
             raise RuntimeError("Paired FC2 requires per-output-channel scales")
         self.adapter = adapter
-        self.down, self.up = adapter_weights
         self.empty = native._empty_cuda_tensor(self.device, torch.float32)
         self.hadamard = native._build_hadamard(GROUP, device=self.device, dtype=torch.float32)
         self.turing = native._cuda_device_should_use_turing_kernels(weight.get_device())
@@ -73,6 +75,8 @@ class PairedFC2:
             rotated = native._rotate_activation(active, self.hadamard, GROUP)
             native._C.quantize_int8_rowwise(wrap(rotated), wrap(q), wrap(scale), False, 0, stream)
 
+        if self.adapter is None:
+            return None
         probes = self.adapter.stats["fp16_delta_relative_l2"]
         if self.adapter.role not in probes and self.reference is None:
             self.reference = F.linear(F.linear(active[:8].float(), self.down.float()), self.up.float())
@@ -134,15 +138,17 @@ class PairedFC2:
         if len(self.low) != 2:
             raise RuntimeError("Both FC2 tiles must be staged before writing")
         self._write(out, 2 * ROWS)
-        for slot, low in enumerate(self.low):
-            self._add_adapter(out[slot * ROWS:(slot + 1) * ROWS], low)
+        if self.adapter is not None:
+            for slot, low in enumerate(self.low):
+                self._add_adapter(out[slot * ROWS:(slot + 1) * ROWS], low)
+            self._count(ROWS, 2, "pair_gemm_and_epilogue")
         self.low.clear()
-        self._count(ROWS, 2, "pair_gemm_and_epilogue")
 
     def write_tail(self, active, out, *, raw_for_native=None):
         if self.low:
             raise RuntimeError("Finish the FC2 pair before writing the tail")
         low = self._prepare(active, 0, TAIL, raw_for_native)
         self._write(out, TAIL)
-        self._add_adapter(out, low)
-        self._count(TAIL, 1, "tail_gemm_and_epilogue")
+        if self.adapter is not None:
+            self._add_adapter(out, low)
+            self._count(TAIL, 1, "tail_gemm_and_epilogue")

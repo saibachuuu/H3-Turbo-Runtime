@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from geometry import from_seconds
-from model_assets import model_filenames
+from model_assets import adapter_path, add_lora_arguments, model_filenames
 from vae_precision import vae_flag_for_stage
 
 CASE = Path(__file__).resolve().parents[1] / "models" / "manifest.json"
@@ -60,13 +60,13 @@ def sample(args, files):
         if recipe["scheduler"] == "simple" and any(abs(a-b)>1e-6 for a,b in zip(values, expected[key], strict=True)):
             raise RuntimeError(f"Sampler schedule differs from the selected recipe {schedule}")
     adapter_stats, dispatch, qk_events = {}, {}, []
-    adapter = str(args.adapter if args.adapter is not None else args.models / files["lora"])
+    adapter = adapter_path(args, files)
     audio_diagnostics = {}
     with ExitStack() as stack:
         stack.enter_context(ffn_ada.install(dispatch))
         stack.enter_context(qk_rope_writeback.install(True, qk_events))
         names = stack.enter_context(apply_streamed_adapter(
-            model, adapter, 1024, adapter_stats, require_all_ffn=True))
+            model, adapter, 1024, adapter_stats, require_all_ffn=adapter is not None))
         if os.getenv("H3_AUDIT_FAST_AUDIO") == "1":
             from audio_recovery import watch_audio_rows
             stack.enter_context(watch_audio_rows(model, True, audio_diagnostics))
@@ -112,6 +112,7 @@ def sample(args, files):
             raise ValueError(f"{name} 潜变量形状、精度或有限性检查失败")
     save_file(parts, str(args.out / "latents.safetensors"))
     return {"steps": args.steps, "schedule": schedule, "ffn": dispatch, "qk_calls": len(qk_events),
+            "lora_enabled": adapter is not None,
             "sol": sol_summary, "audio_diagnostics": audio_diagnostics,
             "latent_sha256": {key: hashlib.sha256(memoryview(value.numpy())).hexdigest() for key,value in parts.items()}}
 
@@ -138,7 +139,7 @@ def main():
     parser.add_argument("--width", type=int, default=832)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--output-fps", type=int, default=24)
-    parser.add_argument("--adapter", type=Path)
+    add_lora_arguments(parser)
     parser.add_argument("--recipe-file", type=Path)
     parser.add_argument("--reserve-vram", type=float, default=None)
     parser.add_argument("--sol-tau", type=float, default=None,

@@ -49,7 +49,7 @@ def _fc1_active(
     inputs: tl.constexpr, active: tl.constexpr, half_rows: tl.constexpr,
     bm: tl.constexpr, bn: tl.constexpr, bk: tl.constexpr, group_m: tl.constexpr,
     native_quant: tl.constexpr, use_div: tl.constexpr, packed_delta: tl.constexpr,
-    lora_scale: tl.constexpr,
+    lora_scale: tl.constexpr, has_lora: tl.constexpr, write_precise: tl.constexpr,
 ):
     # 分在同一组的相邻行共享相同的权重面板。
     tile = tl.program_id(0)
@@ -76,24 +76,26 @@ def _fc1_active(
     # 对齐原生无偏置访问器的两次乘法和 +0，保持有符号零约定。
     gate = (gate_acc.to(tl.float32) * rs[:, None]) * cg[None, :] + 0.0
     value = (value_acc.to(tl.float32) * rs[:, None]) * cv[None, :] + 0.0
-    delta_base = tl.where(mr < half_rows, delta0, delta1)[:, None]
-    row_offset = (mr % half_rows)[:, None] * (2 * active)
-    if packed_delta:
-        selected_delta = delta_base + row_offset + 2 * nc[None, :]
-        dg = tl.load(selected_delta).to(tl.float32)
-        dv = tl.load(selected_delta + 1).to(tl.float32)
-    else:
-        selected_delta = delta_base + row_offset + nc[None, :]
-        dg = tl.load(selected_delta).to(tl.float32)
-        dv = tl.load(selected_delta + active).to(tl.float32)
-    gate = tl.fma(dg, lora_scale, gate)
-    value = tl.fma(dv, lora_scale, value)
-    silu = tl.inline_asm_elementwise(
-        "div.rn.f32 $0, $1, $2;", constraints="=f,f,f",
-        args=[gate, 1.0 + libdevice.exp(-gate)], dtype=tl.float32, is_pure=True, pack=1,
-    )
+    if has_lora:
+        delta_base = tl.where(mr < half_rows, delta0, delta1)[:, None]
+        row_offset = (mr % half_rows)[:, None] * (2 * active)
+        if packed_delta:
+            selected_delta = delta_base + row_offset + 2 * nc[None, :]
+            dg = tl.load(selected_delta).to(tl.float32)
+            dv = tl.load(selected_delta + 1).to(tl.float32)
+        else:
+            selected_delta = delta_base + row_offset + nc[None, :]
+            dg = tl.load(selected_delta).to(tl.float32)
+            dv = tl.load(selected_delta + active).to(tl.float32)
+        gate = tl.fma(dg, lora_scale, gate)
+        value = tl.fma(dv, lora_scale, value)
     output_index = mr[:, None] * active + nc[None, :]
-    tl.store(out + output_index, silu * value)
+    if write_precise:
+        silu = tl.inline_asm_elementwise(
+            "div.rn.f32 $0, $1, $2;", constraints="=f,f,f",
+            args=[gate, 1.0 + libdevice.exp(-gate)], dtype=tl.float32, is_pure=True, pack=1,
+        )
+        tl.store(out + output_index, silu * value)
     if native_quant:
         fast = kitchen_swiglu(gate, value, use_div)
         if packed_delta:
@@ -105,35 +107,42 @@ def _fc1_active(
 
 def fc1_active_ada(a8, row_scale, w8, weight_scale, delta0, delta1, *, native_quant=False, use_div=True,
                    lora_half=False, packed_delta=False, lora_scale=0.0625):
-    """保留两个原 M1024 LoRA 增量，可另输出原生量化使用的快数学激活。
+    """Fuse paired FC1 tiles, with LoRA deltas only when supplied.
 
     packed_delta 模式消费按门/值交错的 delta，并将其原地改写为 FP32 量化输入。
+    Without LoRA, native_quant returns only the native activation in the pair.
     """
     dev = a8.device
     if not torch.is_inference_mode_enabled() or not a8.is_cuda:
         raise ValueError("This direct FC1 path requires CUDA inference mode")
     col_scale = native._int8_weight_scale_arg(weight_scale, dev).reshape(-1)
     row_scale = row_scale.reshape(-1)
+    has_lora = delta0 is not None
+    if has_lora != (delta1 is not None):
+        raise ValueError("Both FC1 LoRA deltas must be supplied together")
     specs = (
         (a8, (2 * ROWS, INPUT), torch.int8), (w8, (2 * WIDTH, INPUT), torch.int8),
         (row_scale, (2 * ROWS,), torch.float32), (col_scale, (2 * WIDTH,), torch.float32),
-        (delta0, (ROWS, 2 * WIDTH), torch.float16), (delta1, (ROWS, 2 * WIDTH), torch.float16),
     )
+    if has_lora:
+        specs += ((delta0, (ROWS, 2 * WIDTH), torch.float16), (delta1, (ROWS, 2 * WIDTH), torch.float16))
     if not all(t.shape == shape and t.dtype == dtype and t.device == dev and t.is_contiguous()
                for t, shape, dtype in specs):
-        raise ValueError("Expected paired H3 FC1 inputs and original LoRA deltas")
+        raise ValueError("Invalid paired H3 FC1 inputs or LoRA deltas")
     if packed_delta and (
-        not native_quant or not lora_half or delta0.data_ptr() % 4 or delta1.data_ptr() % 4
+        not has_lora or not native_quant or not lora_half or delta0.data_ptr() % 4 or delta1.data_ptr() % 4
         or abs(delta0.data_ptr() - delta1.data_ptr()) < delta0.numel() * delta0.element_size()
     ):
         raise ValueError("Packed delta reuse requires distinct aligned FP16 buffers and dual output")
-    lora_dtype = torch.float16 if lora_half else torch.float32
-    out = torch.empty((2 * ROWS, WIDTH), device=dev, dtype=lora_dtype)
-    out_native = torch.empty(out.shape, device=dev, dtype=torch.float32) if native_quant and not packed_delta else out
+    shape = (2 * ROWS, WIDTH)
+    write_precise = has_lora or not native_quant
+    out = (torch.empty(shape, device=dev, dtype=torch.float16 if lora_half else torch.float32)
+           if write_precise else None)
+    out_native = torch.empty(shape, device=dev, dtype=torch.float32) if native_quant and not packed_delta else out
     bm, bn, bk, group = 64, 32, 64, 4
     _fc1_active[(2 * ROWS // bm * (WIDTH // bn),)](
         a8, w8, row_scale, col_scale, delta0, delta1, out, out_native, INPUT, WIDTH, ROWS,
-        bm, bn, bk, group, native_quant, use_div, packed_delta, lora_scale,
+        bm, bn, bk, group, native_quant, use_div, packed_delta, lora_scale, has_lora, write_precise,
         num_warps=4, num_stages=3, enable_fp_fusion=False,
     )
     if packed_delta:

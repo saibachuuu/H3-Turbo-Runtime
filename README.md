@@ -177,6 +177,8 @@ uv run python deploy.py render --comfy /path/to/ComfyUI --models /path/to/weight
 
 CLI：duration 默认 5 秒，width/height 默认 832×480，output-fps 默认 24（原生模型仍以 24fps 推理）。FL2VA Turbo 4/8 步，Ref2VA 推荐 8 步；strategy 默认 fast，允许显式选择 stream，不自动回退。head-group/reserve-vram 为调优选项；adapter 与 recipe-file 供开发者选择兼容的 LoRA 及采样配方。不同生成时长与空间尺寸需要重新编码对应条件。项目内有 [运行时调优手册](.agents/skills/h3-runtime-optimization/SKILL.md)，覆盖 GPU、时长、LoRA 与采样配方。
 
+CLI 传 `--no-lora` 可在 `fast` 或 `stream` 策略下只运行底模，不需要 LoRA 文件；它与 `--adapter` 互斥。不传这两个选项时仍使用变体的默认 LoRA。底模和 VAE 仍按所选变体校验；不带 LoRA 时请重新验证采样配方和质量。
+
 Fast 策略启用 Sol-Attn 后，可用 `--sol-backend native` 选择本地 Triton 稀疏实现；需要同时传 `--sol-tau` 和 `--sol-blocks`（逗号分隔的层索引）。默认仍使用 `compiled`，不会在两者间自动回退。更换权重或生成规格后，请重新验证层白名单、音画质量和出片时间。
 
 **硬件适配：** 运行环境支持通过 `--strategy` 显式指定 Fast 或 Stream 模式，不会隐式回退。如需适配至其他 GPU 架构，请参考 [运行时调优手册](.agents/skills/h3-runtime-optimization/SKILL.md)。

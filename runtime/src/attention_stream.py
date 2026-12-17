@@ -9,12 +9,11 @@ from comfy.ldm.minimax.model import Attention
 from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
 from comfy_kitchen.backends import cuda as native
 from comfy_kitchen.backends.eager import quantization as eager
-from safetensors import safe_open
 import torch
 from torch.nn import functional as F
 
 from w4a8_ops import unpack_for_call
-from lora_adapter import Adapter
+from lora_adapter import Adapter, open_adapter
 from adapter_spec import targets_from_keys, require_targets, required_stream_attention_targets
 
 
@@ -62,7 +61,7 @@ def project_output(layer, hidden, adapter):
     del weight
     scale = scale.float().reshape(1, -1)
     rotation = eager._build_hadamard(convrot_size, device=hidden.device, dtype=hidden.dtype)
-    down_up = adapter.weights(hidden.device)
+    down_up = adapter.weights(hidden.device) if adapter is not None else None
     result = torch.empty((hidden.shape[0], layer.out_features), dtype=dtype, device=hidden.device)
     # The base projection has an independent activation scale for every token.
     # Keep the LoRA row boundaries equal to the original adapter hook.
@@ -71,7 +70,8 @@ def project_output(layer, hidden, adapter):
         x = hidden[subset]
         xq, xs = eager.quantize_int8_rowwise(eager._rotate_activation(x, rotation, convrot_size))
         write_projected(xq, xs, transposed, scale, result[subset])
-        adapter.add(result[subset], x, down_up)
+        if adapter is not None:
+            adapter.add(result[subset], x, down_up)
     return result
 
 
@@ -88,13 +88,16 @@ def stream_attention(module, x, rope, options, adapter, group_size, projection, 
     if projection in ("eager-heads", "eager-heads-tiled-output"):
         rotation = eager._build_hadamard(convrot_size, device=x.device, dtype=x.dtype)
         quantized = eager.quantize_int8_rowwise(eager._rotate_activation(x, rotation, convrot_size))
-    down, up = adapter.weights(x.device)
     inner = module.heads * module.head_dim
     actual_rows = x.shape[0]
-    sums = torch.empty((actual_rows, down.shape[0]), dtype=down.dtype, device=x.device)
-    for begin in range(0, actual_rows, 1024):
-        subset = slice(begin, begin + 1024)
-        sums[subset].copy_(F.linear(x[subset].to(down.dtype), down))
+    up = sums = None
+    if adapter is not None:
+        down, up = adapter.weights(x.device)
+        sums = torch.empty((actual_rows, down.shape[0]), dtype=down.dtype, device=x.device)
+        for begin in range(0, actual_rows, 1024):
+            subset = slice(begin, begin + 1024)
+            sums[subset].copy_(F.linear(x[subset].to(down.dtype), down))
+        del down
     norm_weights = None
     if rope is not None:
         norm_weights = tuple(comfy.model_management.cast_to(layer.weight, device=x.device)
@@ -112,43 +115,45 @@ def stream_attention(module, x, rope, options, adapter, group_size, projection, 
         else:
             projected = project_eager(quantized, block_weight, block_scale, result_dtype)
         del block_weight, block_scale
-        expansion = gather_rows(up, start, end, inner)
-        for begin in range(0, actual_rows, 1024):
-            subset = slice(begin, begin + 1024)
-            projected[subset].add_(F.linear(sums[subset], expansion), alpha=adapter.scale)
+        if adapter is not None:
+            expansion = gather_rows(up, start, end, inner)
+            for begin in range(0, actual_rows, 1024):
+                subset = slice(begin, begin + 1024)
+                projected[subset].add_(F.linear(sums[subset], expansion), alpha=adapter.scale)
+            del expansion
         inputs = attention_inputs(module, projected, group_size, rope, norm_weights)
         # Comfy Kitchen takes the inputs from the containers. Once it packs
         # them into INT8, the original FP32 projection can be reclaimed.
-        del projected, expansion
+        del projected
         attended = optimized_attention(
             *inputs, group_size, preferred_attention=module.comfy_attention, skip_reshape=True,
             mask=None, transformer_options=options,
         ).squeeze(0)
         output[:, start:end].copy_(attended)
         del inputs, attended
-    del weight, scale, sums, up, down, quantized
-    if output_adapter is None:
-        result = module.out_proj(output)
-    else:
-        result = project_output(module.out_proj, output, output_adapter)
-    return result
+    del weight, scale, sums, up, quantized
+    if projection == "eager-heads-tiled-output":
+        return project_output(module.out_proj, output, output_adapter)
+    return module.out_proj(output)
 
 
 @contextmanager
 def stream_qkv(patcher, path, group_size, stats, projection):
     transformer = patcher.model.diffusion_model
     original = Attention.forward
-    with safe_open(path, framework="pt", device="cpu") as tensors:
-        if projection == "eager-heads-tiled-output":
+    with open_adapter(path) as tensors:
+        if tensors is not None and projection == "eager-heads-tiled-output":
             require_targets(targets_from_keys(tensors.keys()),
                             required_stream_attention_targets(len(transformer.blocks)),
                             "Selected head-streaming attention")
         targets = {}
         for index, block in enumerate(transformer.blocks):
-            prefix = f"diffusion_model.blocks.{index}.attn"
-            qkv = Adapter(tensors, prefix + ".qkv_proj", block.attn.qkv_proj, stats, None)
-            out = (Adapter(tensors, prefix + ".out_proj", block.attn.out_proj, stats, None)
-                   if projection == "eager-heads-tiled-output" else None)
+            qkv = out = None
+            if tensors is not None:
+                prefix = f"diffusion_model.blocks.{index}.attn"
+                qkv = Adapter(tensors, prefix + ".qkv_proj", block.attn.qkv_proj, stats, None)
+                if projection == "eager-heads-tiled-output":
+                    out = Adapter(tensors, prefix + ".out_proj", block.attn.out_proj, stats, None)
             targets[id(block.attn)] = (qkv, out)
 
         def forward(module, x, rope_freqs=None, transformer_options=None):

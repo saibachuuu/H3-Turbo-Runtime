@@ -1,6 +1,6 @@
 """Keep H3's W4A8 linears and apply the LightX2V low-rank residual layer by layer."""
 from collections import Counter
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 
 from safetensors import safe_open
 import torch
@@ -93,15 +93,18 @@ def chunked_mlp(module, hidden, rows, first, second):
     return out
 
 
+def open_adapter(path):
+    return nullcontext() if path is None else safe_open(str(path), framework="pt", device="cpu")
+
+
 @contextmanager
 def apply_streamed_adapter(patcher, path, rows, stats, compact_path=None, *, require_all_ffn=False):
-    """Install a model-scoped LoRA overlay; restore upstream hooks on exit."""
+    """Install bounded FFN chunks and, when selected, the model-scoped LoRA overlay."""
     transformer = patcher.model.diffusion_model
     with ExitStack() as session:
-        tensors = session.enter_context(safe_open(str(path), framework="pt", device="cpu"))
-        compact = (session.enter_context(safe_open(str(compact_path), framework="pt", device="cpu"))
-                   if compact_path else None)
-        names = targets_from_keys(tensors.keys())
+        tensors = session.enter_context(open_adapter(path))
+        compact = session.enter_context(open_adapter(compact_path))
+        names = targets_from_keys(tensors.keys()) if tensors is not None else set()
         main = {id(block.mlp): f"diffusion_model.blocks.{i}.mlp" for i, block in enumerate(transformer.blocks)}
         main_ffn = required_ffn_targets(len(transformer.blocks))
         stats.update(loaded_targets=len(names), main_ffn_targets=len(main_ffn & names),

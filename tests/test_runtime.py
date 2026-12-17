@@ -95,6 +95,23 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(vae_flag_for_stage("audio"), "--fp32-vae")
             self.assertEqual(vae_flag_for_stage("video"), "--fp16-vae")
 
+    def test_no_lora_skips_adapter_but_not_backbone_checks(self):
+        from tempfile import TemporaryDirectory
+        from render import verify_weights
+
+        manifest = {"weights": [{"id": "dit", "name": "dit.safetensors", "bytes": 3},
+                                {"id": "lora", "name": "lora.safetensors", "bytes": 2}]}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            backbone = root / "dit.safetensors"
+            backbone.write_bytes(b"dit")
+            verify_weights(root, manifest, no_lora=True)
+            with self.assertRaisesRegex(ValueError, "lora\\.safetensors"):
+                verify_weights(root, manifest)
+            backbone.write_bytes(b"wrong size")
+            with self.assertRaisesRegex(ValueError, "dit\\.safetensors"):
+                verify_weights(root, manifest, no_lora=True)
+
     def test_optional_ref2va_uses_same_shared_vaes(self):
         from model_assets import selected_weights, model_filenames
 

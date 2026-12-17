@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from geometry import from_seconds
-from model_assets import model_filenames
+from model_assets import adapter_path, add_lora_arguments, model_filenames
 from vae_precision import vae_flag_for_stage
 
 CASE = Path(__file__).resolve().parents[1] / "models" / "manifest.json"
@@ -56,12 +56,12 @@ def sample(args, files):
         if recipe["scheduler"] == "simple" and any(abs(a-b)>1e-6 for a,b in zip(values, expected[key], strict=True)):
             raise RuntimeError(f"Sampler schedule differs from the selected recipe {schedule}")
     adapter_stats = {}
-    adapter = str(args.adapter if args.adapter is not None else args.models / files["lora"])
+    adapter = adapter_path(args, files)
     from contextlib import ExitStack
     import os
     with ExitStack() as stack:
         names = stack.enter_context(apply_streamed_adapter(model, adapter, 1024, adapter_stats))
-        if os.getenv("H3_SAFE_FC2_LORA", "1") == "1":
+        if adapter is not None and os.getenv("H3_SAFE_FC2_LORA", "1") == "1":
             from audio_precision import safe_fc2_lora
             stack.enter_context(safe_fc2_lora(adapter_stats.setdefault("fc2_fp32_preempt", [])))
         if args.head_group:
@@ -94,6 +94,7 @@ def sample(args, files):
         raise ValueError(f"Nonfinite or mismatched latent: observed={observed}, expected={shapes}")
     save_file(parts, str(args.out / "latents.safetensors"))
     return {"steps": args.steps, "schedule": schedule, "layer_summary": layer_summary, "adapter": adapter_stats, "audio_diagnosis": audio_diagnosis,
+            "lora_enabled": adapter is not None,
             "latent_sha256": {key: hashlib.sha256(memoryview(value.numpy())).hexdigest() for key,value in parts.items()}}
 
 
@@ -117,7 +118,7 @@ def main():
     parser.add_argument("--width", type=int, default=832)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--output-fps", type=int, default=24)
-    parser.add_argument("--adapter", type=Path)
+    add_lora_arguments(parser)
     parser.add_argument("--recipe-file", type=Path)
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--variant", choices=("fl2va", "ref2va"), default="fl2va")
